@@ -1,0 +1,8 @@
+node_modules
+dist
+.git
+.gitignore
+*.log
+e2e-tmp
+playwright-report
+test-results

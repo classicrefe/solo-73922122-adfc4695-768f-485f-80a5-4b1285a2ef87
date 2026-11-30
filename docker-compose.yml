@@ -1,0 +1,13 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kerning-organizer:local
+    container_name: kerning-organizer
+    ports:
+      # HOST_PORT 可覆盖，例如 HOST_PORT=8080 docker compose up --build
+      - "${HOST_PORT:-8080}:80"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
