@@ -19,6 +19,15 @@ import {
   type PairDisplay,
 } from './lib/project';
 
+/** 一次组值编辑开始时的确认态：预览与取消都以此为基。 */
+interface EditBase {
+  result: OrganizeResult;
+  actual: number[][];
+  problems: string[];
+  basis: string;
+  edited: boolean;
+}
+
 interface Session {
   lefts: string[];
   rights: string[];
@@ -31,6 +40,8 @@ interface Session {
   reorganizedTimes: number;
   /** 整理后是否手动改过组值（此时例外数不一定仍是最少）。 */
   edited: boolean;
+  /** 非空表示正在编辑组值：actual/result 是未确认的预览，确认或恢复都基于它。 */
+  editBase: EditBase | null;
 }
 
 function organizeSession(
@@ -54,6 +65,7 @@ function organizeSession(
     problems,
     reorganizedTimes,
     edited: false,
+    editBase: null,
   };
 }
 
@@ -88,17 +100,55 @@ export default function App() {
     setNotice(null);
   };
 
-  const changeGroupValue = (groupIndex: number, rightIndex: number, value: number) => {
-    if (!session) return;
-    const nextActual = applyGroupValue(
-      session.result,
-      session.actual,
-      groupIndex,
-      rightIndex,
-      value,
+  const snapshotBase = (current: Session): EditBase => ({
+    result: current.result,
+    actual: current.actual,
+    problems: current.problems,
+    basis: current.basis,
+    edited: current.edited,
+  });
+
+  /** 聚焦开始编辑：记下确认态，供预览回算与取消恢复。 */
+  const beginGroupValueEdit = () => {
+    setSession((current) =>
+      current && !current.editBase ? { ...current, editBase: snapshotBase(current) } : current,
     );
+  };
+
+  /**
+   * 预览（编辑中敲出合法整数）：只让「编辑开始时随组值」的字对跟着变，
+   * 例外与固定的划分保持基线状态，也不回写录入矩阵。
+   */
+  const previewGroupValue = (groupIndex: number, rightIndex: number, value: number) => {
+    setSession((current) => {
+      if (!current) return current;
+      const base = current.editBase ?? snapshotBase(current);
+      return {
+        ...current,
+        actual: applyGroupValue(base.result, base.actual, groupIndex, rightIndex, value),
+        // withGroupValue 保留基线的例外表与固定表，只换组值。
+        result: withGroupValue(base.result, groupIndex, rightIndex, value),
+        editBase: base,
+      };
+    });
+  };
+
+  /**
+   * 确认（Enter 或失焦且整格合法）：基于编辑基线应用新组值并重算例外，
+   * 只有此时「确认值等于例外值」的字对才按原规则改为随组值；
+   * 录入矩阵也只在这里回写已确认的值。
+   */
+  const confirmGroupValue = (groupIndex: number, rightIndex: number, value: number) => {
+    if (!session) return;
+    const base = session.editBase ?? snapshotBase(session);
+    if (value === base.result.groups[groupIndex]?.values[rightIndex]) {
+      // 值未变：直接结束编辑、回到基线，不标 edited，也不回写矩阵。
+      if (session.editBase) setSession({ ...session, ...base, editBase: null });
+      return;
+    }
+    const nextActual = applyGroupValue(base.result, base.actual, groupIndex, rightIndex, value);
     const nextResult = refreshPairs(
-      withGroupValue(session.result, groupIndex, rightIndex, value),
+      withGroupValue(base.result, groupIndex, rightIndex, value),
       nextActual,
       session.pinned,
     );
@@ -115,11 +165,21 @@ export default function App() {
       ],
       basis: '上一次整理的分组；组值已改动，实际间距已同步',
       edited: true,
+      editBase: null,
     });
     setNotice(null);
   };
 
+  /** 取消（失焦时整格非法）：恢复编辑前的组值与间距，录入矩阵不动。 */
+  const cancelGroupValueEdit = () => {
+    if (!session?.editBase) return;
+    setSession({ ...session, ...session.editBase, editBase: null });
+  };
+
   const reOrganize = () => {
+    // 若点击本按钮时组值输入框仍在编辑，浏览器会先触发其失焦：
+    // 确认（整格合法）或恢复（非法）已在本次点击前结算，这里用到的
+    // session.actual 必为已确认的实际间距。
     if (!session) return;
     const limit = Number(reLimitRaw.trim());
     const max = session.lefts.length;
@@ -209,7 +269,7 @@ export default function App() {
       />
       {session ? (
         <p className="input-note">
-          整理结果打开时，下方分组改值会同步回写上面的矩阵；如需重新录入，直接修改矩阵即可退出整理视图。
+          整理结果打开时，下方分组改值会在确认后回写上面的矩阵；如需重新录入，直接修改矩阵即可退出整理视图。
         </p>
       ) : null}
 
@@ -236,22 +296,31 @@ export default function App() {
 
       {session ? (
         <>
-          <div className={`alert ${session.problems.length === 0 ? 'ok' : 'error'}`} role="status">
-            {session.problems.length === 0 ? (
-              <>
-                <strong>核对通过。</strong>
-                {' '}实际间距与当前整理结果逐对一致：例外 {session.result.exceptionCount} 个、
-                固定 {session.result.fixedPairCount} 个（固定值均保留）。
-              </>
-            ) : (
-              <>
-                <strong>核对发现问题：</strong>
-                <ul>
-                  {session.problems.map((problem) => <li key={problem}>{problem}</li>)}
-                </ul>
-              </>
-            )}
-          </div>
+          {session.editBase ? (
+            <div className="alert info" role="status">
+              <strong>正在预览组值改动。</strong>
+              {' '}实际间距与样字随输入即时更新，但只有编辑开始时「随组值」的字对跟着变，
+              例外与固定字对保持自己的数值。按 Enter 或离开输入框时，整格是合法整数才确认
+              （确认后例外才按新组值重算），否则恢复编辑前的组值与间距。
+            </div>
+          ) : (
+            <div className={`alert ${session.problems.length === 0 ? 'ok' : 'error'}`} role="status">
+              {session.problems.length === 0 ? (
+                <>
+                  <strong>核对通过。</strong>
+                  {' '}实际间距与当前整理结果逐对一致：例外 {session.result.exceptionCount} 个、
+                  固定 {session.result.fixedPairCount} 个（固定值均保留）。
+                </>
+              ) : (
+                <>
+                  <strong>核对发现问题：</strong>
+                  <ul>
+                    {session.problems.map((problem) => <li key={problem}>{problem}</li>)}
+                  </ul>
+                </>
+              )}
+            </div>
+          )}
 
           <div className="reorganize-bar">
             <div className="reorganize-fields">
@@ -277,7 +346,7 @@ export default function App() {
 
           {notice ? <div className="alert info" role="status">{notice}</div> : null}
 
-          {session.edited ? (
+          {session.edited && !session.editBase ? (
             <div className="alert info" role="status">
               已手动改组值：例外表按「当前组值 vs 实际间距」即时反映，但此时例外数
               不一定仍为最少。点「再次整理」可按当前实际间距重新求最少例外。
@@ -287,7 +356,10 @@ export default function App() {
           <GroupTable
             result={session.result}
             edited={session.edited}
-            onGroupValueChange={changeGroupValue}
+            onGroupValueEditStart={beginGroupValueEdit}
+            onGroupValuePreview={previewGroupValue}
+            onGroupValueCommit={confirmGroupValue}
+            onGroupValueEditCancel={cancelGroupValueEdit}
           />
 
           <ActualMatrix session={session} />
@@ -311,6 +383,11 @@ export default function App() {
             <li>固定字对不参与组值选择，也不计入例外；其数值与固定标记始终保留。</li>
             <li>每个左字仅属于一组；分组数不超过上限，实际组数在同等例外数下取更少。</li>
             <li>改组值只更新「随组值」的字对；例外与固定字对保留自己的数值。</li>
+            <li>
+              编辑组值时即时预览（只有编辑开始时随组值的字对跟着变）；按 Enter 或离开
+              输入框时整格为合法整数才确认，否则恢复编辑前的组值与间距；只有确认后的
+              组值等于例外值时，该例外才改为随组值。
+            </li>
             <li>再次整理以当前实际间距为准重新求最少例外，固定标记不丢失。</li>
           </ul>
         </details>
